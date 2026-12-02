@@ -1,0 +1,19 @@
+# MoonGate
+
+Модульный сетевой мини-сервер и шлюз на базе Lua и Zig с поддержкой интеграции на Go, JavaScript и Rust.
+
+## Возможности проекта
+- Обработка HTTP-запросов, маршрутизация API, WebSocket-сообщений, стриминг данных и проксирование трафика.
+- Защита соединений через ограничение частоты запросов, проверку токенов и контроль целостности.
+- Высокоскоростная буферизация, разбор заголовков и расчёт контрольных сумм на низкоуровневых модулях Zig.
+- Подключение внешних обработчиков и клиентских сервисов на Go, JS и Rust.
+
+EN:
+
+Modular Lua and Zig network mini-server and gateway with Go, JavaScript, and Rust integration support.
+
+## Capabilities
+- Handle HTTP requests, API routing, WebSocket messages, data streaming, and traffic proxying.
+- Protect connections via rate limiting, token checks, and integrity verification.
+- Run fast buffering, header parsing, and checksum calculations in low-level Zig modules.
+- Connect external handlers and client services written in Go, JS, and Rust.

@@ -1,0 +1,1451 @@
+
+=== core_config.lua ===
+local M = {}
+
+local config = {
+    host = "127.0.0.1",
+    port = 8080,
+    max_connections = 500,
+    timeout = 30,
+    log_path = "security.log"
+}
+
+function M.set(key, value)
+    if config[key] ~= nil then
+        config[key] = value
+    end
+end
+
+function M.get(key)
+    return config[key]
+end
+
+function M.load_from_table(tbl)
+    if type(tbl) ~= "table" then
+        return false
+    end
+    for k, v in pairs(tbl) do
+        if config[k] ~= nil then
+            config[k] = v
+        end
+    end
+    return true
+end
+
+return M
+=== core_lifecycle.lua ===
+local audit = require("sec_audit")
+
+local M = {}
+local is_running = false
+
+function M.startup()
+    is_running = true
+    audit.log_event("INFO", "SYSTEM", "MoonGate lifecycle initialized")
+end
+
+function M.shutdown()
+    is_running = false
+    audit.log_event("INFO", "SYSTEM", "MoonGate lifecycle terminated gracefully")
+end
+
+function M.status()
+    return is_running
+end
+
+return M
+=== core_router.lua ===
+local sanitizer = require("sec_sanitizer")
+local headers = require("sec_headers")
+
+local M = {}
+local routes = {}
+
+function M.register(method, path, handler)
+    if not routes[method] then
+        routes[method] = {}
+    end
+    routes[method][path] = handler
+end
+
+function M.dispatch(method, raw_path, body)
+    local path = sanitizer.sanitize_path(raw_path)
+    local method_routes = routes[method]
+
+    if not method_routes or not method_routes[path] then
+        local resp_body = "404 Not Found"
+        local hdrs = headers.serialize()
+        return string.format("HTTP/1.1 404 Not Found\r\n%s\r\nContent-Length: %d\r\n\r\n%s", hdrs, #resp_body, resp_body)
+    end
+
+    local handler = method_routes[path]
+    local success, result = pcall(handler, body)
+
+    if not success then
+        local resp_body = "500 Internal Server Error"
+        local hdrs = headers.serialize()
+        return string.format("HTTP/1.1 500 Internal Server Error\r\n%s\r\nContent-Length: %d\r\n\r\n%s", hdrs, #resp_body, resp_body)
+    end
+
+    local hdrs = headers.serialize()
+    return string.format("HTTP/1.1 200 OK\r\n%s\r\nContent-Length: %d\r\n\r\n%s", hdrs, #result, result)
+end
+
+return M
+=== core_server.lua ===
+local socket = require("socket")
+local firewall = require("sec_firewall")
+local ratelimit = require("sec_ratelimit")
+local audit = require("sec_audit")
+
+local M = {}
+
+function M.listen(host, port, callback)
+    local server = assert(socket.bind(host, port))
+    local ip, real_port = server:getsockname()
+    audit.log_event("INFO", ip, "Server started on " .. ip .. ":" .. real_port)
+
+    while true do
+        local client = server:accept()
+        client:settimeout(30)
+        local client_ip, client_port = client:getpeername()
+
+        if not firewall.check_ip(client_ip) then
+            audit.log_event("WARN", client_ip, "Blocked by firewall")
+            client:close()
+        elseif not ratelimit.is_allowed(client_ip) then
+            audit.log_event("WARN", client_ip, "Rate limit exceeded")
+            client:send("HTTP/1.1 429 Too Many Requests\r\n\r\n")
+            client:close()
+        else
+            local request, err = client:receive()
+            if not err and request then
+                local response = callback(request, client_ip)
+                client:send(response)
+            end
+            client:close()
+        end
+    end
+end
+
+return M
+=== sec_audit.lua ===
+local M = {}
+
+local max_body_size = 1048576
+local max_header_size = 8192
+local log_file = "security.log"
+
+function M.configure(body_limit, header_limit, path)
+    max_body_size = body_limit or max_body_size
+    max_header_size = header_limit or max_header_size
+    log_file = path or log_file
+end
+
+function M.check_payload_size(headers_raw, body_raw)
+    if headers_raw and #headers_raw > max_header_size then
+        return false, "HEADER_TOO_LARGE"
+    end
+    if body_raw and #body_raw > max_body_size then
+        return false, "PAYLOAD_TOO_LARGE"
+    end
+    return true, nil
+end
+
+function M.log_event(level, ip, message)
+    local timestamp = os.date("%Y-%m-%d %H:%M:%S")
+    local entry = string.format("[%s] [%s] [%s] %s\n", timestamp, level, ip or "UNKNOWN", message)
+    local file = io.open(log_file, "a")
+    if file then
+        file:write(entry)
+        file:close()
+    end
+end
+
+return M
+=== sec_auth.lua ===
+local M = {}
+
+local valid_tokens = {}
+
+function M.register_token(token, role)
+    valid_tokens[token] = {
+        role = role or "user",
+        created = os.time()
+    }
+end
+
+function M.revoke_token(token)
+    valid_tokens[token] = nil
+end
+
+function M.verify_header(auth_header)
+    if type(auth_header) ~= "string" then
+        return false, nil
+    end
+    local token = auth_header:match("^Bearer%s+(.+)$")
+    if not token then
+        return false, nil
+    end
+    local data = valid_tokens[token]
+    if not data then
+        return false, nil
+    end
+    return true, data.role
+end
+
+function M.generate_token(length)
+    local chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    local len = length or 32
+    local res = {}
+    math.randomseed(os.time() + tonumber(tostring({}):match("0x(%x+)"), 16))
+    for i = 1, len do
+        local idx = math.random(1, #chars)
+        res[i] = chars:sub(idx, idx)
+    end
+    return table.concat(res)
+end
+
+return M
+=== sec_firewall.lua ===
+local M = {}
+
+local blacklist = {}
+local whitelist = {}
+local use_whitelist = false
+
+function M.set_whitelist_mode(enabled)
+    use_whitelist = enabled
+end
+
+function M.block_ip(ip)
+    blacklist[ip] = true
+end
+
+function M.unblock_ip(ip)
+    blacklist[ip] = nil
+end
+
+function M.allow_ip(ip)
+    whitelist[ip] = true
+end
+
+function M.check_ip(ip)
+    if not ip then
+        return false
+    end
+    if blacklist[ip] then
+        return false
+    end
+    if use_whitelist and not whitelist[ip] then
+        return false
+    end
+    return true
+end
+
+return M
+=== sec_headers.lua ===
+local M = {}
+
+local default_headers = {
+    ["X-Content-Type-Options"] = "nosniff",
+    ["X-Frame-Options"] = "DENY",
+    ["X-XSS-Protection"] = "1; mode=block",
+    ["Referrer-Policy"] = "strict-origin-when-cross-origin",
+    ["Content-Security-Policy"] = "default-src 'self'",
+    ["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+}
+
+function M.set_header(name, value)
+    default_headers[name] = value
+end
+
+function M.apply(response_headers)
+    local result = response_headers or {}
+    for k, v in pairs(default_headers) do
+        if not result[k] then
+            result[k] = v
+        end
+    end
+    return result
+end
+
+function M.serialize()
+    local lines = {}
+    for k, v in pairs(default_headers) do
+        table.insert(lines, k .. ": " .. v)
+    end
+    return table.concat(lines, "\r\n")
+end
+
+return M
+=== sec_ratelimit.lua ===
+local M = {}
+
+local clients = {}
+local max_requests = 60
+local window_seconds = 60
+
+function M.configure(limit, window)
+    max_requests = limit or max_requests
+    window_seconds = window or window_seconds
+end
+
+function M.is_allowed(ip)
+    local now = os.time()
+    local record = clients[ip]
+
+    if not record or (now - record.start_time) >= window_seconds then
+        clients[ip] = {
+            count = 1,
+            start_time = now
+        }
+        return true
+    end
+
+    if record.count < max_requests then
+        record.count = record.count + 1
+        return true
+    end
+
+    return false
+end
+
+function M.cleanup()
+    local now = os.time()
+    for ip, record in pairs(clients) do
+        if (now - record.start_time) >= window_seconds then
+            clients[ip] = nil
+        end
+    end
+end
+
+return M
+=== sec_sanitizer.lua ===
+local M = {}
+
+function M.sanitize_path(path)
+    if type(path) ~= "string" then
+        return "/"
+    end
+    local clean = path:gsub("%.%.", "")
+    clean = clean:gsub("//+", "/")
+    clean = clean:gsub("[%c%z]", "")
+    if clean:sub(1, 1) ~= "/" then
+        clean = "/" .. clean
+    end
+    return clean
+end
+
+function M.escape_html(str)
+    if type(str) ~= "string" then
+        return ""
+    end
+    local replacements = {
+        ["&"] = "&amp;",
+        ["<"] = "&lt;",
+        [">"] = "&gt;",
+        ['"'] = "&quot;",
+        ["'"] = "&#39;"
+    }
+    return str:gsub('[&<>"\']', replacements)
+end
+
+function M.is_safe_header(key, value)
+    if type(key) ~= "string" or type(value) ~= "string" then
+        return false
+    end
+    if key:find("[\r\n]") or value:find("[\r\n]") then
+        return false
+    end
+    return true
+end
+
+return M
+=== Controllers/ctrl_api_router.lua ===
+local base = require("Controllers.ctrl_base")
+
+local M = {}
+local endpoints = {}
+
+function M.add(route, fn)
+    if type(route) == "string" and type(fn) == "function" then
+        endpoints[route] = fn
+    end
+end
+
+function M.call(route, payload)
+    local fn = endpoints[route]
+    if not fn then
+        return base.error_response("Endpoint not found", 404)
+    end
+    return fn(payload)
+end
+
+return M
+=== Controllers/ctrl_base.lua ===
+local M = {}
+
+function M.json_response(data)
+    return '{"status":"success","data":' .. tostring(data) .. '}'
+end
+
+function M.text_response(text)
+    return tostring(text or "")
+end
+
+function M.error_response(message, code)
+    return string.format('{"status":"error","code":%d,"message":"%s"}', code or 400, message or "Bad Request")
+end
+
+return M
+=== Controllers/ctrl_bridge_go.lua ===
+local base = require("Controllers.ctrl_base")
+local M = {}
+
+function M.handle_go_request(payload)
+    if not payload or payload == "" then
+        return base.error_response("Invalid Go payload", 400)
+    end
+    return base.json_response('{"bridge":"go","status" : "processed","bytes":' .. #payload .. '}')
+end
+
+function M.verify_go_signature(sig)
+    return sig and #sig > 0
+end
+
+return M
+=== Controllers/ctrl_bridge_js.lua ===
+local base = require("Controllers.ctrl_base")
+local M = {}
+
+function M.handle_js_event(data)
+    if not data then
+        return base.error_response("Missing JS event data", 400)
+    end
+    return base.json_response('{"bridge":"js","received":true}')
+end
+
+function M.format_json_response(tbl_str)
+    return base.json_response(tbl_str or "{}")
+end
+
+return M
+=== Controllers/ctrl_bridge_rust.lua ===
+local base = require("Controllers.ctrl_base")
+local M = {}
+
+function M.execute_rust_task(binary_data)
+    if not binary_data then
+        return base.error_response("Empty Rust buffer", 400)
+    end
+    return base.json_response('{"bridge":"rust","processed_safely":true}')
+end
+
+function M.validate_memory_block(ptr)
+    return tonumber(ptr) ~= nil and tonumber(ptr) > 0
+end
+
+return M
+=== Controllers/ctrl_cache.lua ===
+local M = {}
+local store = {}
+local ttl_map = {}
+
+function M.set(key, value, ttl)
+    store[key] = value
+    ttl_map[key] = os.time() + (ttl or 60)
+end
+
+function M.get(key)
+    local expire = ttl_map[key]
+    if not expire or os.time() > expire then
+        store[key] = nil
+        ttl_map[key] = nil
+        return nil
+    end
+    return store[key]
+end
+
+function M.clear()
+    store = {}
+    ttl_map = {}
+end
+
+return M
+=== Controllers/ctrl_config_bridge.lua ===
+local M = {}
+local local_settings = {
+    debug = false,
+    max_items = 100
+}
+
+function M.get(key)
+    return local_settings[key]
+end
+
+function M.set(key, value)
+    if local_settings[key] ~= nil then
+        local_settings[key] = value
+        return true
+    end
+    return false
+end
+
+return M
+=== Controllers/ctrl_diagnostics.lua ===
+local base = require("Controllers.ctrl_base")
+
+local M = {}
+
+function M.report()
+    local lua_ver = _VERSION or "Lua"
+    local mem = collectgarbage("count")
+    local info = string.format('{"engine":"%s","memory_kb":%.2f,"os_time":%d}', lua_ver, mem, os.time())
+    return base.json_response(info)
+end
+
+return M
+=== Controllers/ctrl_dispatcher.lua ===
+local M = {}
+local queue = {}
+
+function M.enqueue(task_name, payload)
+    table.insert(queue, {
+        name = task_name,
+        data = payload,
+        time = os.time()
+    })
+    return #queue
+end
+
+function M.pop()
+    if #queue == 0 then return nil end
+    return table.remove(queue, 1)
+end
+
+function M.size()
+    return #queue
+end
+
+return M
+=== Controllers/ctrl_error_handler.lua ===
+local base = require("Controllers.ctrl_base")
+
+local M = {}
+
+function M.handle(err, code)
+    local status = code or 500
+    local msg = tostring(err or "Unknown error")
+    return base.error_response(msg, status)
+end
+
+function M.wrap(fn, payload)
+    local ok, res = pcall(fn, payload)
+    if not ok then
+        return M.handle(res, 500)
+    end
+    return res
+end
+
+return M
+=== Controllers/ctrl_events.lua ===
+local M = {}
+local listeners = {}
+
+function M.on(event_name, handler)
+    if not listeners[event_name] then
+        listeners[event_name] = {}
+    end
+    table.insert(listeners[event_name], handler)
+end
+
+function M.emit(event_name, data)
+    local handlers = listeners[event_name]
+    if not handlers then return end
+    for _, fn in ipairs(handlers) do
+        if type(fn) == "function" then
+            fn(data)
+        end
+    end
+end
+
+return M
+=== Controllers/ctrl_formatter.lua ===
+local M = {}
+
+function M.to_json(tbl)
+    return '{"formatted":true}'
+end
+
+function M.to_text(str)
+    return tostring(str or "")
+end
+
+function M.to_html(content)
+    return "<html><body>" .. tostring(content or "") .. "</body></html>"
+end
+
+return M
+=== Controllers/ctrl_headers_map.lua ===
+local M = {}
+
+local allowed_custom_headers = {
+    ["x-moongate-client"] = true,
+    ["x-request-id"] = true
+}
+
+function M.validate_header(name, value)
+    if not name or not value then return false end
+    local lower_name = name:lower()
+    if allowed_custom_headers[lower_name] then
+        return #value > 0
+    end
+    return false
+end
+
+return M
+=== Controllers/ctrl_heartbeat.lua ===
+local M = {}
+local start_time = os.time()
+
+function M.ping()
+    return "PONG"
+end
+
+function M.uptime()
+    return os.time() - start_time
+end
+
+function M.status_payload()
+    return '{"module":"heartbeat","active":true,"uptime":' .. M.uptime() .. '}'
+end
+
+return M
+=== Controllers/ctrl_home.lua ===
+local base = require("Controllers.ctrl_base")
+
+local M = {}
+
+function M.index(body)
+    return base.text_response("Welcome to MoonGate 1.0 Server")
+end
+
+function M.health(body)
+    return base.json_response('{"status":"UP","uptime":' .. os.time() .. '}')
+end
+
+return M
+=== Controllers/ctrl_logger.lua ===
+local M = {}
+local log_target = "controllers.log"
+
+function M.set_target(path)
+    if path and type(path) == "string" then
+        log_target = path
+    end
+end
+
+function M.write(level, tag, message)
+    local entry = string.format("[%s] [%s] [%s] %s\n", os.date("%Y-%m-%d %H:%M:%S"), level or "INFO", tag or "GENERAL", message or "")
+    local file = io.open(log_target, "a")
+    if file then
+        file:write(entry)
+        file:close()
+    end
+end
+
+return M
+=== Controllers/ctrl_metrics.lua ===
+local base = require("Controllers.ctrl_base")
+
+local M = {}
+local request_counter = 0
+
+function M.increment()
+    request_counter = request_counter + 1
+end
+
+function M.get_metrics(body)
+    local data = string.format('{"requests_total":%d}', request_counter)
+    return base.json_response(data)
+end
+
+return M
+=== Controllers/ctrl_parser.lua ===
+local M = {}
+
+function M.parse_query(query_string)
+    local params = {}
+    if not query_string then return params end
+    for k, v in query_string:gmatch("([^&=]+)=([^&=]+)") do
+        params[k] = v
+    end
+    return params
+end
+
+function M.parse_headers(header_block)
+    local headers = {}
+    if not header_block then return headers end
+    for line in header_block:gmatch("[^\r\n]+") do
+        local k, v = line:match("^([^:]+):%s*(.+)$")
+        if k and v then
+            headers[k:lower()] = v
+        end
+    end
+    return headers
+end
+
+return M
+=== Controllers/ctrl_payload.lua ===
+local base = require("Controllers.ctrl_base")
+local M = {}
+
+function M.normalize(raw)
+    if type(raw) ~= "string" then
+        return "{}"
+    end
+    return raw:gsub("%s+", " ")
+end
+
+return M
+=== Controllers/ctrl_pipeline.lua ===
+local M = {}
+
+function M.process(input, funcs)
+    local data = input
+    if type(funcs) ~= "table" then return data end
+    for _, fn in ipairs(funcs) do
+        if type(fn) == "function" then
+            data = fn(data)
+        end
+    end
+    return data
+end
+
+return M
+=== Controllers/ctrl_rate_limiter.lua ===
+local M = {}
+local hits = {}
+
+function M.check(key, limit, window)
+    local now = os.time()
+    local record = hits[key]
+    if not record or (now - record.start) > (window or 60) then
+        hits[key] = { count = 1, start = now }
+        return true
+    end
+    if record.count < (limit or 10) then
+        record.count = record.count + 1
+        return true
+    end
+    return false
+end
+
+return M
+=== Controllers/ctrl_response_builder.lua ===
+local M = {}
+
+function M.build(status_code, body, custom_headers)
+    local code = status_code or 200
+    local content = body or ""
+    local headers = custom_headers or {}
+    
+    local lines = {
+        string.format("HTTP/1.1 %d OK", code),
+        "Content-Length: " .. #content
+    }
+    
+    for k, v in pairs(headers) do
+        table.insert(lines, k .. ": " .. v)
+    end
+    
+    table.insert(lines, "")
+    table.insert(lines, content)
+    
+    return table.concat(lines, "\r\n")
+end
+
+return M
+=== Controllers/ctrl_rpc.lua ===
+local base = require("Controllers.ctrl_base")
+local M = {}
+
+function M.dispatch_rpc(method_name, args)
+    if not method_name then
+        return base.error_response("RPC method not specified", 400)
+    end
+    return base.json_response('{"rpc_method":"' .. method_name .. '","executed":true}')
+end
+
+return M
+=== Controllers/ctrl_session.lua ===
+local M = {}
+local sessions = {}
+
+function M.create(user_id)
+    local token = "sess_" .. os.time() .. "_" .. math.random(1000, 9999)
+    sessions[token] = {
+        user_id = user_id,
+        created_at = os.time()
+    }
+    return token
+end
+
+function M.get(token)
+    return sessions[token]
+end
+
+function M.destroy(token)
+    sessions[token] = nil
+end
+
+return M
+=== Controllers/ctrl_static.lua ===
+local base = require("Controllers.ctrl_base")
+
+local M = {}
+
+function M.get_page(path)
+    if not path or path == "" then
+        return base.error_response("Path not specified", 404)
+    end
+    return base.text_response("Static content for: " .. path)
+end
+
+return M
+=== Controllers/ctrl_status.lua ===
+local base = require("Controllers.ctrl_base")
+
+local M = {}
+
+function M.get_stats(body)
+    local memory = collectgarbage("count")
+    local info = string.format('{"memory_kb":%.2f,"time":%d}', memory, os.time())
+    return base.json_response(info)
+end
+
+return M
+=== Controllers/ctrl_sync.lua ===
+local base = require("Controllers.ctrl_base")
+local M = {}
+
+function M.sync_session(session_id)
+    if not session_id then
+        return base.error_response("Session required", 400)
+    end
+    return base.json_response('{"session":"' .. session_id .. '","synced":true}')
+end
+
+return M
+=== Controllers/ctrl_transformer.lua ===
+local M = {}
+
+function M.keys_to_lower(tbl)
+    local res = {}
+    if type(tbl) ~= "table" then return res end
+    for k, v in pairs(tbl) do
+        if type(k) == "string" then
+            res[k:lower()] = v
+        else
+            res[k] = v
+        end
+    end
+    return res
+end
+
+function M.trim_strings(str)
+    if type(str) ~= "string" then return "" end
+    return (str:gsub("^%s*(.-)%s*$", "%1"))
+end
+
+return M
+=== Controllers/ctrl_users.lua ===
+local base = require("Controllers.ctrl_base")
+
+local M = {}
+local users = {
+    {id = 1, name = "Admin"},
+    {id = 2, name = "Operator"}
+}
+
+function M.list(body)
+    local parts = {}
+    for _, u in ipairs(users) do
+        table.insert(parts, string.format('{"id":%d,"name":"%s"}', u.id, u.name))
+    end
+    return base.json_response("[" .. table.concat(parts, ",") .. "]")
+end
+
+function M.create(body)
+    if not body or body == "" then
+        return base.error_response("Empty body", 400)
+    end
+    return base.json_response('{"created":true}')
+end
+
+return M
+=== Controllers/ctrl_validator.lua ===
+local M = {}
+
+function M.is_string(val)
+    return type(val) == "string" and #val > 0
+end
+
+function M.is_number(val)
+    return type(val) == "number" or (type(val) == "string" and tonumber(val) ~= nil)
+end
+
+function M.validate_length(val, min, max)
+    if type(val) ~= "string" then return false end
+    local len = #val
+    if min and len < min then return false end
+    if max and len > max then return false end
+    return true
+end
+
+return M
+=== Controllers/integration.go ===
+package main
+
+import (
+	"bytes"
+	"net/http"
+)
+
+type MoonGateClient struct {
+	BaseURL string
+}
+
+func NewMoonGateClient(url string) *MoonGateClient {
+	return &MoonGateClient{BaseURL: url}
+}
+
+func (c *MoonGateClient) SendPayload(payload []byte) (*http.Response, error) {
+	return http.Post(c.BaseURL+"/bridge/go", "application/json", bytes.NewBuffer(payload))
+}
+=== Controllers/integration.js ===
+const http = require('http');
+
+class MoonGateBridge {
+    constructor(host = '127.0.0.1', port = 8080) {
+        this.host = host;
+        this.port = port;
+    }
+
+    sendEvent(data, callback) {
+        const payload = JSON.stringify(data);
+        const options = {
+            hostname: this.host,
+            port: this.port,
+            path: '/bridge/js',
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': payload.length
+            }
+        };
+
+        const req = http.request(options, (res) => {
+            let body = '';
+            res.on('data', (chunk) => body += chunk);
+            res.on('end', () => callback(null, body));
+        });
+
+        req.on('error', (e) => callback(e));
+        req.write(payload);
+        req.end();
+    }
+}
+
+module.exports = MoonGateBridge;
+=== Controllers/integration.rs ===
+use reqwest::Client;
+use serde_json::json;
+
+pub struct MoonGateRustBridge {
+    client: Client,
+    base_url: String,
+}
+
+impl MoonGateRustBridge {
+    pub fn new(base_url: &str) -> Self {
+        Self {
+            client: Client::new(),
+            base_url: base_url.to_string(),
+        }
+    }
+
+    pub async fn send_task(&self, task_name: &str) -> Result<String, reqwest::Error> {
+        let url = format!("{}/bridge/rust", self.base_url);
+        let payload = json!({ "task": task_name });
+
+        let res = self.client.post(&url)
+            .json(&payload)
+            .send()
+            .await?
+            .text()
+            .await?;
+
+        Ok(res)
+    }
+}
+=== Controllers/Helpers/hlp_codec.lua ===
+local M = {}
+
+function M.hex_encode(str)
+    if type(str) ~= "string" then
+        return ""
+    end
+    return (str:gsub(".", function(c)
+        return string.format("%02x", string.byte(c))
+    end))
+end
+
+function M.hex_decode(hex)
+    if type(hex) ~= "string" or #hex % 2 ~= 0 then
+        return nil
+    end
+    if hex:find("[^0-9a-fA-F]") then
+        return nil
+    end
+    return (hex:gsub("..", function(h)
+        return string.char(tonumber(h, 16))
+    end))
+end
+
+return M
+=== Controllers/Helpers/hlp_fs.lua ===
+local M = {}
+
+function M.read_file(filepath)
+    if type(filepath) ~= "string" or filepath == "" then
+        return nil, "INVALID_PATH"
+    end
+    local f, err = io.open(filepath, "rb")
+    if not f then
+        return nil, tostring(err)
+    end
+    local content = f:read("*a")
+    f:close()
+    return content, nil
+end
+
+function M.write_file(filepath, content)
+    if type(filepath) ~= "string" or filepath == "" then
+        return false, "INVALID_PATH"
+    end
+    local f, err = io.open(filepath, "wb")
+    if not f then
+        return false, tostring(err)
+    end
+    f:write(tostring(content or ""))
+    f:close()
+    return true, nil
+end
+
+function M.exists(filepath)
+    if type(filepath) ~= "string" or filepath == "" then
+        return false
+    end
+    local f = io.open(filepath, "r")
+    if f then
+        f:close()
+        return true
+    end
+    return false
+end
+
+return M
+=== Controllers/Helpers/hlp_guard.lua ===
+local M = {}
+
+function M.require_type(val, expected_type, name)
+    if type(val) ~= expected_type then
+        error((name or "value") .. " must be of type " .. expected_type .. ", got " .. type(val), 2)
+    end
+    return val
+end
+
+function M.non_empty_string(val, name)
+    if type(val) ~= "string" or #val == 0 then
+        error((name or "string") .. " must be a non-empty string", 2)
+    end
+    return val
+end
+
+function M.clamp_num(val, min_val, max_val)
+    local n = tonumber(val) or 0
+    if min_val and n < min_val then
+        n = min_val
+    end
+    if max_val and n > max_val then
+        n = max_val
+    end
+    return n
+end
+
+return M
+=== Controllers/Helpers/hlp_json.lua ===
+local M = {}
+
+function M.escape_str(str)
+    if type(str) ~= "string" then
+        return ""
+    end
+    local map = {
+        ['"'] = '\\"',
+        ['\\'] = '\\\\',
+        ['\b'] = '\\b',
+        ['\f'] = '\\f',
+        ['\n'] = '\\n',
+        ['\r'] = '\\r',
+        ['\t'] = '\\t'
+    }
+    return str:gsub('["\\\b\f\n\r\t]', map)
+end
+
+function M.kv_object(tbl)
+    if type(tbl) ~= "table" then
+        return "{}"
+    end
+    local items = {}
+    for k, v in pairs(tbl) do
+        local key = M.escape_str(tostring(k))
+        local val
+        if type(v) == "number" or type(v) == "boolean" then
+            val = tostring(v)
+        else
+            val = '"' .. M.escape_str(tostring(v)) .. '"'
+        end
+        table.insert(items, '"' .. key .. '":' .. val)
+    end
+    return "{" .. table.concat(items, ",") .. "}"
+end
+
+return M
+=== Controllers/Helpers/hlp_loader.lua ===
+local M = {}
+
+function M.safe_require(module_name)
+    if type(module_name) ~= "string" or module_name == "" then
+        return nil, "INVALID_MODULE_NAME"
+    end
+    local ok, mod = pcall(require, module_name)
+    if not ok then
+        return nil, tostring(mod)
+    end
+    return mod, nil
+end
+
+function M.has_module(module_name)
+    local mod = M.safe_require(module_name)
+    return mod ~= nil
+end
+
+return M
+=== Controllers/Helpers/hlp_path.lua ===
+local M = {}
+
+function M.join(...)
+    local parts = {...}
+    local cleaned = {}
+    for _, p in ipairs(parts) do
+        if type(p) == "string" and p ~= "" then
+            local part = p:gsub("^/+", ""):gsub("/+$", "")
+            if part ~= "" then
+                table.insert(cleaned, part)
+            end
+        end
+    end
+    return table.concat(cleaned, "/")
+end
+
+function M.ext(filepath)
+    if type(filepath) ~= "string" then
+        return ""
+    end
+    return filepath:match("%.([^./\\]+)$") or ""
+end
+
+return M
+=== Controllers/Helpers/hlp_string.lua ===
+local M = {}
+
+function M.trim(str)
+    if type(str) ~= "string" then
+        return ""
+    end
+    return (str:gsub("^%s*(.-)%s*$", "%1"))
+end
+
+function M.split(str, sep)
+    local result = {}
+    if type(str) ~= "string" then
+        return result
+    end
+    local delimiter = sep or ","
+    local pattern = "([^" .. delimiter .. "]+)"
+    for match in str:gmatch(pattern) do
+        table.insert(result, match)
+    end
+    return result
+end
+
+function M.starts_with(str, prefix)
+    if type(str) ~= "string" or type(prefix) ~= "string" then
+        return false
+    end
+    return str:sub(1, #prefix) == prefix
+end
+
+return M
+=== Controllers/Helpers/hlp_table.lua ===
+local M = {}
+
+function M.is_empty(tbl)
+    if type(tbl) ~= "table" then
+        return true
+    end
+    return next(tbl) == nil
+end
+
+function M.keys(tbl)
+    local res = {}
+    if type(tbl) ~= "table" then
+        return res
+    end
+    for k in pairs(tbl) do
+        table.insert(res, k)
+    end
+    return res
+end
+
+function M.merge(dst, src)
+    local target = dst or {}
+    if type(src) ~= "table" then
+        return target
+    end
+    for k, v in pairs(src) do
+        target[k] = v
+    end
+    return target
+end
+
+return M
+=== Controllers/Helpers/hlp_time.lua ===
+local M = {}
+
+function M.now()
+    return os.time()
+end
+
+function M.iso_utc(timestamp)
+    local ts = timestamp or os.time()
+    return os.date("!%Y-%m-%dT%H:%M:%SZ", ts)
+end
+
+function M.elapsed(start_ts)
+    local start = tonumber(start_ts) or os.time()
+    local diff = os.time() - start
+    if diff < 0 then
+        return 0
+    end
+    return diff
+end
+
+return M
+=== Controllers/Helpers/hlp_uuid.lua ===
+local M = {}
+
+local seeded = false
+
+local function ensure_seed()
+    if not seeded then
+        local ptr = tonumber(tostring({}):match("0x(%x+)"), 16) or 0
+        math.randomseed((os.time() * 100000) + ptr)
+        seeded = true
+    end
+end
+
+function M.v4()
+    ensure_seed()
+    local template = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx"
+    return (template:gsub("[xy]", function(c)
+        local v = (c == "x") and math.random(0, 15) or math.random(8, 11)
+        return string.format("%x", v)
+    end))
+end
+
+function M.short_id(len)
+    ensure_seed()
+    local n = tonumber(len) or 12
+    if n < 1 then n = 1 end
+    local alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+    local out = {}
+    for i = 1, n do
+        local idx = math.random(1, #alphabet)
+        out[i] = alphabet:sub(idx, idx)
+    end
+    return table.concat(out)
+end
+
+return M
+=== Controllers/Helpers/hlp_104857_buffer.zig ===
+const std = @import("std");
+
+pub const RingBuffer = struct {
+    data: [4096]u8 = [_]u8{0} ** 4096,
+    read_pos: usize = 0,
+    write_pos: usize = 0,
+    count: usize = 0,
+
+    pub fn init() RingBuffer {
+        return .{};
+    }
+
+    pub fn capacity(self: *const RingBuffer) usize {
+        _ = self;
+        return 4096;
+    }
+
+    pub fn len(self: *const RingBuffer) usize {
+        return self.count;
+    }
+
+    pub fn isEmpty(self: *const RingBuffer) bool {
+        return self.count == 0;
+    }
+
+    pub fn write(self: *RingBuffer, input: []const u8) usize {
+        var written: usize = 0;
+        for (input) |byte| {
+            if (self.count == self.data.len) {
+                break;
+            }
+            self.data[self.write_pos] = byte;
+            self.write_pos = (self.write_pos + 1) % self.data.len;
+            self.count += 1;
+            written += 1;
+        }
+        return written;
+    }
+
+    pub fn read(self: *RingBuffer, output: []u8) usize {
+        var read_bytes: usize = 0;
+        for (output) |*slot| {
+            if (self.count == 0) {
+                break;
+            }
+            slot.* = self.data[self.read_pos];
+            self.read_pos = (self.read_pos + 1) % self.data.len;
+            self.count -= 1;
+            read_bytes += 1;
+        }
+        return read_bytes;
+    }
+
+    pub fn clear(self: *RingBuffer) void {
+        self.read_pos = 0;
+        self.write_pos = 0;
+        self.count = 0;
+    }
+};
+=== Controllers/Helpers/hlp_209715_checksum.zig ===
+const std = @import("std");
+
+pub fn fnv1a32(data: []const u8) u32 {
+    var hash: u32 = 0x811c9dc5;
+    for (data) |byte| {
+        hash ^= @as(u32, byte);
+        hash *%= 0x01000193;
+    }
+    return hash;
+}
+
+pub fn fnv1a64(data: []const u8) u64 {
+    var hash: u64 = 0xcbf29ce484222325;
+    for (data) |byte| {
+        hash ^= @as(u64, byte);
+        hash *%= 0x100000001b3;
+    }
+    return hash;
+}
+
+pub fn crc32(data: []const u8) u32 {
+    return std.hash.Crc32.hash(data);
+}
+
+pub fn verifyFnv1a32(data: []const u8, expected: u32) bool {
+    return fnv1a32(data) == expected;
+}
+=== Controllers/Helpers/hlp_314159_parser.zig ===
+const std = @import("std");
+
+pub const RequestLine = struct {
+    method: []const u8,
+    target: []const u8,
+    version: []const u8,
+};
+
+pub fn parseRequestLine(line: []const u8) ?RequestLine {
+    const trimmed = std.mem.trim(u8, line, "\r\n ");
+    var it = std.mem.tokenizeScalar(u8, trimmed, ' ');
+    const method = it.next() orelse return null;
+    const target = it.next() orelse return null;
+    const version = it.next() orelse return null;
+    if (it.next() != null) {
+        return null;
+    }
+    return RequestLine{
+        .method = method,
+        .target = target,
+        .version = version,
+    };
+}
+
+pub fn findHeaderEnd(buffer: []const u8) ?usize {
+    return std.mem.indexOf(u8, buffer, "\r\n\r\n");
+}
+
+pub fn isMethodSafe(method: []const u8) bool {
+    return std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD") or std.mem.eql(u8, method, "OPTIONS");
+}
+=== Controllers/Helpers/hlp_timer.zig ===
+const std = @import("std");
+
+pub const Stopwatch = struct {
+    start_ns: i128,
+
+    pub fn start() Stopwatch {
+        return Stopwatch{
+            .start_ns = std.time.nanoTimestamp(),
+        };
+    }
+
+    pub fn elapsedNs(self: *const Stopwatch) i128 {
+        const now = std.time.nanoTimestamp();
+        if (now <= self.start_ns) {
+            return 0;
+        }
+        return now - self.start_ns;
+    }
+
+    pub fn elapsedMs(self: *const Stopwatch) u64 {
+        const ns = self.elapsedNs();
+        return @intCast(@divTrunc(ns, std.time.ns_per_ms));
+    }
+
+    pub fn reset(self: *Stopwatch) void {
+        self.start_ns = std.time.nanoTimestamp();
+    }
+};
+
+pub fn isExpired(start_ns: i128, timeout_ms: u64) bool {
+    const now = std.time.nanoTimestamp();
+    if (now <= start_ns) {
+        return false;
+    }
+    const elapsed_ms: u64 = @intCast(@divTrunc(now - start_ns, std.time.ns_per_ms));
+    return elapsed_ms >= timeout_ms;
+}                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 
